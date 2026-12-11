@@ -62,6 +62,7 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
     private var remainingNodes = 0
     private var incomplete = false
     private var lastFocusedAt: TimeInterval?
+    private(set) var lastReadSkipReason: String?
 
     init(access: Access,
          allowed: @escaping () -> Bool,
@@ -115,15 +116,33 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
     /// A focused center is not a passive banner surface. Its existing
     /// notifications must not be imported as newly received messages.
     func read() -> Snapshot? {
-        guard let focused = centerIsFocused(), !focused else { return nil }
-        guard let windows = fetch({ try access.windows() }), windows.count <= 32 else { return nil }
+        lastReadSkipReason = nil
+        guard let focused = centerIsFocused() else {
+            lastReadSkipReason = "centerIsFocused=nil(incomplete=\(incomplete),allowed=\(allowed()))"
+            return nil
+        }
+        guard !focused else {
+            lastReadSkipReason = "centerIsFocused=true"
+            return nil
+        }
+        guard let windows = fetch({ try access.windows() }) else {
+            lastReadSkipReason = "windows=nil(incomplete=\(incomplete),allowed=\(allowed()))"
+            return nil
+        }
+        guard windows.count <= 32 else {
+            lastReadSkipReason = "windowsCount=\(windows.count)"
+            return nil
+        }
         var roots: [(root: Access.Element, window: Access.Element, transient: Bool)] = []
         for window in windows {
             var found: [(root: Access.Element, transient: Bool)] = []
             findBanners(window, depth: 0, into: &found)
             roots += found.map { ($0.root, window, $0.transient) }
         }
-        guard usable else { return nil }
+        guard usable else {
+            lastReadSkipReason = "findBannersUnusable(incomplete=\(incomplete),remaining=\(remainingNodes),expired=\(clock() >= deadline),allowed=\(allowed()))"
+            return nil
+        }
         var items: [NotchSystemNotification] = []
         var nextTargets = targets
         var currentIDs = Set<UUID>()
@@ -153,7 +172,10 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
                                       nativeIdentity: identity, item: item))
             items.append(item)
         }
-        guard usable else { return nil }
+        guard usable else {
+            lastReadSkipReason = "contentUnusable(incomplete=\(incomplete),remaining=\(remainingNodes),expired=\(clock() >= deadline),allowed=\(allowed()))"
+            return nil
+        }
         ambiguousIdentities = Set(identityCounts.filter { $0.value > 1 }.map(\.key))
         items = items.map { item in
             guard let target = nextTargets.first(where: { $0.item.id == item.id }),

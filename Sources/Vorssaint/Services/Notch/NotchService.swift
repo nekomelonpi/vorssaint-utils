@@ -4,6 +4,7 @@
 import AppKit
 import Combine
 import IOKit.ps
+import OSLog
 import SwiftUI
 
 struct NotchNotice: Equatable {
@@ -128,6 +129,8 @@ struct NotchNotice: Equatable {
 /// their original owners, gates and privacy rules.
 final class NotchService: ObservableObject {
     static let shared = NotchService()
+    private static let notificationLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "vorssaint",
+                                                category: "NotchNotifications")
     static let fullscreenVisibilityDidChange = Notification.Name("NotchFullscreenVisibilityDidChange")
 
     @Published private(set) var geometry = NotchGeometry(
@@ -4858,6 +4861,8 @@ final class NotchService: ObservableObject {
                     : shown || self.expanded
                 if canReplace, self.captureControls == nil, !self.dragPlaceholder {
                     NotchNotificationService.shared.hideNative(item.id)
+                } else {
+                    Self.notificationLog.notice("Notification not replaced in island: shown=\(shown, privacy: .public) canReplace=\(canReplace, privacy: .public) showsFeedback=\(self.showsSystemFeedback, privacy: .public) acceptsFeedback=\(self.acceptsSystemFeedback, privacy: .public) running=\(self.running, privacy: .public) suspended=\(self.suspended, privacy: .public) hiddenFullscreen=\(self.hiddenInFullscreen, privacy: .public) hiddenUntilHover=\(self.hiddenUntilHover, privacy: .public) concealedMC=\(self.windowHost?.isConcealedForMissionControl ?? false, privacy: .public) expanded=\(self.expanded, privacy: .public) noticeCanPresent=\(self.noticeCanPresent, privacy: .public) currentNotice=\(String(describing: self.notice?.event), privacy: .public) noticeExpanded=\(self.noticeExpanded, privacy: .public) captureControls=\(self.captureControls != nil, privacy: .public) dragPlaceholder=\(self.dragPlaceholder, privacy: .public)")
                 }
             }.store(in: &subscriptions)
         }

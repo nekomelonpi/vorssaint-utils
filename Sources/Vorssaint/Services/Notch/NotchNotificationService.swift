@@ -41,6 +41,8 @@ final class NotchNotificationService: ObservableObject {
     private var hidesNative = false
     private var heldCheck: NotchNotificationInbox.ArrivalCheck?
     private var heldWork: DispatchWorkItem?
+    private var lastSkipNoticeReason: String?
+    private var lastSkipNoticeAt: TimeInterval = 0
     private let notifications = [kAXWindowCreatedNotification, kAXLayoutChangedNotification,
                                  kAXUIElementDestroyedNotification, kAXFocusedWindowChangedNotification]
 
@@ -83,7 +85,10 @@ final class NotchNotificationService: ObservableObject {
             }
             service.scheduleScan()
         }
-        guard AXObserverCreate(nextPID, callback, &created) == .success, let created else { return }
+        guard AXObserverCreate(nextPID, callback, &created) == .success, let created else {
+            Self.log.notice("Failed to create Notification Center AXObserver for pid \(nextPID, privacy: .public)")
+            return
+        }
         let app = AXUIElementCreateApplication(nextPID)
         AXUIElementSetMessagingTimeout(app, 0.1)
         let context = Unmanaged.passUnretained(self).toOpaque()
@@ -91,13 +96,16 @@ final class NotchNotificationService: ObservableObject {
         for name in notifications {
             if AXObserverAddNotification(created, app, name as CFString, context) == .success { attached = true }
         }
-        guard attached else { return }
+        guard attached else {
+            Self.log.notice("Failed to register any Notification Center AX notifications for pid \(nextPID, privacy: .public)")
+            return
+        }
         pid = nextPID; application = app; observer = created
         cancellation = DispatchWorkItem {}
         reader = NotchNotificationReader(pid: nextPID, cancellation: cancellation)
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
         monitoring = true
-        Self.log.info("Notification Center accessibility observer attached")
+        Self.log.notice("Notification Center accessibility observer attached (pid: \(nextPID, privacy: .public))")
         scan()
     }
 
@@ -155,12 +163,28 @@ final class NotchNotificationService: ObservableObject {
         reading = true
         let requested = generation
         queue.async { [weak self] in
+            let refreshStart = ProcessInfo.processInfo.systemUptime
             NotchNotificationSources.refreshIfStale()
+            let refreshElapsed = ProcessInfo.processInfo.systemUptime - refreshStart
             let snapshot = reader.read()
+            let skipReason = snapshot == nil ? reader.lastReadSkipReason : nil
             DispatchQueue.main.async {
                 guard let self, self.generation == requested else { return }
                 self.reading = false
-                if let snapshot { self.accept(snapshot.items) }
+                if refreshElapsed >= 0.5 {
+                    Self.log.notice("NotchNotificationSources refresh took \(refreshElapsed, format: .fixed(precision: 2), privacy: .public)s")
+                }
+                if let snapshot {
+                    self.lastSkipNoticeReason = nil
+                    self.accept(snapshot.items)
+                } else if let skipReason {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if skipReason != self.lastSkipNoticeReason || now - self.lastSkipNoticeAt >= 2 {
+                        self.lastSkipNoticeReason = skipReason
+                        self.lastSkipNoticeAt = now
+                        Self.log.notice("Skipped Notification Center scan: \(skipReason, privacy: .public)")
+                    }
+                }
                 self.placeNative()
                 if self.rescan { self.rescan = false; self.scheduleScan() }
             }
@@ -195,7 +219,7 @@ final class NotchNotificationService: ObservableObject {
     private func publish(_ arrivals: [NotchSystemNotification]) {
         guard !arrivals.isEmpty else { return }
         let withIcon = arrivals.filter { appIcons[$0.content.app] != nil }.count
-        Self.log.debug("Mirroring \(arrivals.count, privacy: .public) new notifications, \(withIcon, privacy: .public) with app icon")
+        Self.log.notice("Mirroring \(arrivals.count, privacy: .public) new notification(s), \(withIcon, privacy: .public) with app icon")
         for item in arrivals { received.send(item) }
     }
 
@@ -215,7 +239,11 @@ final class NotchNotificationService: ObservableObject {
                 DispatchQueue.main.async {
                     guard let self, self.generation == requested, self.heldCheck == check else { return }
                     self.heldWork = nil; self.heldCheck = nil
+                    let pendingBeforeSettle = self.inbox.pendingItems.count
                     if let arrivals = self.inbox.settleArrivals(check, centerFocused: focused, checkedAt: checkedAt) {
+                        if pendingBeforeSettle > 0 && focused == true {
+                            Self.log.notice("Discarded \(pendingBeforeSettle, privacy: .public) pending notification(s): Notification Center reported focused")
+                        }
                         self.trimIcons()
                         self.publish(arrivals)
                         self.placeNative()
@@ -260,7 +288,10 @@ final class NotchNotificationService: ObservableObject {
     /// The island shows this banner, so its original can leave the screen.
     func hideNative(_ id: UUID) {
         guard monitoring, NotchNotificationSupport.dismissesNative(),
-              items.contains(where: { $0.id == id }) else { return }
+              items.contains(where: { $0.id == id }) else {
+            Self.log.notice("Skipped hideNative: monitoring=\(self.monitoring, privacy: .public) dismissesNative=\(NotchNotificationSupport.dismissesNative(), privacy: .public)")
+            return
+        }
         if NotchNotificationSupport.storesOnlyInIsland() { closeNative(id, islandOnly: true) }
         guard NotchNotificationSupport.movesNativeWindow else {
             closeNative(id)
@@ -318,9 +349,9 @@ final class NotchNotificationService: ObservableObject {
                     !permission.isCancelled && (!islandOnly || NotchNotificationSupport.storesOnlyInIsland())
                 }
                 if closed && islandOnly {
-                    Self.log.info("Removed the system copy of a mirrored notification")
+                    Self.log.notice("Removed the system copy of a mirrored notification")
                 } else if !closed && !permission.isCancelled {
-                    Self.log.debug("Could not close a mirrored native banner")
+                    Self.log.notice("Could not close a mirrored native banner (islandOnly=\(islandOnly, privacy: .public))")
                 }
             }
         }
