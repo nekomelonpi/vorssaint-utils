@@ -48,11 +48,41 @@ enum NotchNotificationTests {
                && NotchNotificationSupport.nativeIdentity("title") == nil,
                "a structural view marker is not a durable notification identity")
         let attributedContent = NotchNotificationContent(app: "", title: "Alex, Sam", subtitle: "Group", body: "Hello, everyone")
-        suite.expect(NotchNotificationSupport.applicationLabel(from: "Chat, Inc., Alex, Sam, Group, Hello, everyone", content: attributedContent) == "Chat, Inc.",
+        suite.expect(NotchNotificationSupport.applicationLabels(from: "Chat, Inc., Alex, Sam, Group, Hello, everyone", content: attributedContent) == ["Chat, Inc."],
                "formatted descriptions preserve commas in app names, senders and messages")
-        suite.expect(NotchNotificationSupport.applicationLabel(from: "Chat, Different message", content: attributedContent) == nil
-               && NotchNotificationSupport.applicationLabel(from: "Alex, Sam, Group, Hello, everyone", content: attributedContent) == nil,
+        suite.expect(NotchNotificationSupport.applicationLabels(from: "Chat, Different message", content: attributedContent).isEmpty
+               && NotchNotificationSupport.applicationLabels(from: "Alex, Sam, Group, Hello, everyone", content: attributedContent).isEmpty,
                "unmatched descriptions and message-only descriptions cannot invent an app source")
+        let localized = NotchNotificationContent(app: "", title: "图标验收", subtitle: "", body: "本机图标测试")
+        let localizedSource = NotchNotificationSupport.applicationLabels(
+            from: "脚本编辑器 图标验收, 本机图标测试", content: localized)
+        suite.expect(localizedSource == ["脚本编辑器"]
+                && NotchNotificationSupport.applicationLabels(from: "图标验收, 本机图标测试", content: localized).isEmpty,
+            "macOS Chinese banners separate the app name from the exact message with a space")
+        for separator in ["：", "：\u{3000}", "， ", ": ", "\n"] {
+            suite.expect(NotchNotificationSupport.applicationLabels(
+                from: "微信\(separator)图标验收, 本机图标测试", content: localized) == ["微信"],
+                "localized source punctuation does not hide a verified application's icon")
+        }
+        suite.expect(NotchNotificationSupport.applicationLabels(
+            from: "微信图标验收, 本机图标测试", content: localized).isEmpty,
+            "a source label needs a boundary before the notification title")
+        let formats = ["%@，%@，已叠放", "%@，%@，已叠放，来自iPhone", "%1$@%2$@",
+                       "%@、%@、スタック"].compactMap(NotchNotificationSupport.ApplicationDescriptionFormat.init)
+        for description in ["微信，图标验收, 本机图标测试，已叠放",
+                            "微信，图标验收, 本机图标测试，已叠放，来自iPhone",
+                            "微信图标验收, 本机图标测试",
+                            "微信、图标验收, 本机图标测试、スタック"] {
+            suite.expect(NotchNotificationSupport.applicationLabels(
+                from: description, content: localized, formats: formats) == ["微信"],
+                "the localized notification template identifies the source from the complete message")
+        }
+        for description in ["图标验收, 本机图标测试", "图标验收, 本机图标测试，已叠放",
+                            "微信，图标验收, 另一条消息，已叠放", "微信，图标验收, 本机图标测试，其他尾缀"] {
+            suite.expect(NotchNotificationSupport.applicationLabels(
+                from: description, content: localized, formats: formats).isEmpty,
+                "unknown annotations or different messages cannot supply an application name")
+        }
         let applications = [(name: "Chat", bundleIdentifier: "test.chat"),
                             (name: "Mail", bundleIdentifier: "test.mail")]
         suite.expect(NotchNotificationSupport.sourceBundleIdentifier(for: [" chat "], applications: applications) == "test.chat",
@@ -82,6 +112,24 @@ enum NotchNotificationTests {
                                                                      installed: installed + [
             (name: "Chat", bundleIdentifier: "test.chat")]) == nil,
                "two installed apps sharing a name never pick one of them for a closed source")
+        let embedded = [(name: "Chat", bundleIdentifier: "test.chat.helper"),
+                        (name: "Extension", bundleIdentifier: "test.extension")]
+        suite.expect(NotchNotificationSupport.sourceBundleIdentifier(for: ["Chat"], running: applications,
+                                                                     installed: installed, embedded: embedded) == "test.chat",
+               "a bundled helper sharing its running host's name cannot make the source ambiguous")
+        suite.expect(NotchNotificationSupport.sourceBundleIdentifier(for: ["Chat"], running: [],
+                                                                     installed: installed, embedded: embedded) == "test.chat-copy",
+               "a still-running helper cannot take the name of its closed installed host")
+        suite.expect(NotchNotificationSupport.sourceBundleIdentifier(for: ["Chat"], running: [],
+                                                                     installed: applications + installed, embedded: embedded) == nil,
+               "a helper cannot break a tie between two standalone apps")
+        suite.expect(NotchNotificationSupport.sourceBundleIdentifier(for: ["Extension"], running: applications,
+                                                                     installed: installed, embedded: embedded) == "test.extension",
+               "an embedded app with its own unique name can still be resolved")
+        suite.expect(NotchNotificationSupport.isEmbeddedApplication(
+            at: URL(fileURLWithPath: "/Applications/Chat.app/Contents/MacOS/Extension.app"))
+            && !NotchNotificationSupport.isEmbeddedApplication(at: URL(fileURLWithPath: "/Applications/Chat.app")),
+            "bundle URLs distinguish an application from its embedded helpers")
         suite.expect(NotchNotificationSupport.sourceBundleIdentifier(for: ["Contact photo", "Chat"], applications: applications) == "test.chat",
                "an application icon label can identify the source beside an unrelated contact image")
         suite.expect(NotchNotificationSupport.sourceBundleIdentifier(for: ["Chat", "Mail"], applications: applications) == nil,
@@ -166,8 +214,22 @@ enum NotchNotificationTests {
                "the banner setting names the per-app desktop alerts needed for mirroring")
         defaults.set(true, forKey: DefaultsKey.notchDismissNativeNotifications)
         suite.expect(NotchNotificationSupport.dismissesNative(in: defaults), "native closing requires both notification opt-ins")
+        suite.expect(!NotchNotificationSupport.storesOnlyInIsland(in: defaults),
+                     "hiding the original banner does not opt in to island-only history")
+        defaults.set(true, forKey: DefaultsKey.notchNotificationsIslandOnly)
+        suite.expect(NotchNotificationSupport.storesOnlyInIsland(in: defaults),
+                     "island-only history is available with banner hiding and mirroring on")
+        suite.expect(NotchNotificationSupport.centerOpeningGrace
+                     + NotchNotificationSupport.islandOnlyCloseGrace < 1,
+                     "island-only closing can finish within a banner shortened by a competing notification")
+        defaults.set(false, forKey: DefaultsKey.notchDismissNativeNotifications)
+        suite.expect(!NotchNotificationSupport.storesOnlyInIsland(in: defaults),
+                     "turning off banner hiding also stops island-only history")
+        defaults.set(true, forKey: DefaultsKey.notchDismissNativeNotifications)
         defaults.set(false, forKey: AppFeature.notchNotifications.availabilityKey)
         suite.expect(!NotchSupport.routes(.systemNotification, in: defaults) && !NotchNotificationSupport.dismissesNative(in: defaults), "the hub gates the reader, banners and native closing together")
+        suite.expect(!NotchNotificationSupport.storesOnlyInIsland(in: defaults),
+                     "island-only history stops when notification mirroring is unavailable")
         defaults.set(true, forKey: AppFeature.notchNotifications.availabilityKey)
         defaults.set("notifications", forKey: DefaultsKey.notchHiddenModules)
         suite.expect(!NotchNotificationSupport.isEnabled(in: defaults), "hiding notifications also stops reading messages")

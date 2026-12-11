@@ -44,7 +44,7 @@ struct NotchNotificationInbox {
     private var primed = false
     private var opening: ArrivalCheck?
 
-    var arrivalCheck: ArrivalCheck? { pendingItems.isEmpty ? nil : opening }
+    var arrivalCheck: ArrivalCheck? { opening }
 
     mutating func windowCreated(at now: TimeInterval) {
         opening = ArrivalCheck(id: UUID(), openedAt: now)
@@ -76,15 +76,16 @@ struct NotchNotificationInbox {
         return arrivals
     }
 
-    /// The opening stays unresolved across slow reads and failed focus
-    /// queries. Only a fresh check for this window may publish its arrivals.
+    /// Expire empty openings too: a later banner can reuse the same native
+    /// window without a new opening event. Pending messages still need focus.
     mutating func settleArrivals(_ check: ArrivalCheck, centerFocused: Bool?, checkedAt: TimeInterval)
         -> [NotchSystemNotification]? {
-        guard opening == check, checkedAt >= check.notBefore, let centerFocused else { return nil }
+        guard opening == check, checkedAt >= check.notBefore,
+              pendingItems.isEmpty || centerFocused != nil else { return nil }
         opening = nil
         let arrivals = pendingItems
         pendingItems.removeAll()
-        guard !centerFocused else { return [] }
+        guard centerFocused == false else { return [] }
         for item in arrivals {
             items.insert(item, at: 0)
             if items.count > NotchNotificationSupport.maximumItems { items.removeLast() }
@@ -110,12 +111,40 @@ enum NotchNotificationSupport {
         let value: String
     }
 
+    struct ApplicationDescriptionFormat {
+        let separator: String
+        let suffix: String
+
+        init?(_ template: String) {
+            let template = NotchNotificationSupport.normalizedLabel(template)
+            let parts: [String]
+            if template.hasPrefix("%1$@") {
+                parts = template.dropFirst(4).components(separatedBy: "%2$@")
+            } else if template.hasPrefix("%@") {
+                parts = template.dropFirst(2).components(separatedBy: "%@")
+            } else {
+                return nil
+            }
+            guard parts.count == 2, !parts.contains(where: { $0.contains("%") }) else { return nil }
+            separator = parts[0]
+            suffix = parts[1]
+        }
+    }
+
+    static let applicationDescriptionKeys = [
+        "%@, %@, stacked, from iPhone", "%@, %@, stacked", "%@, %@, from iPhone",
+        "%@, %@", "%@ %@",
+    ]
+
     static let bannerRoles: Set<String> = ["AXNotificationCenterAlert", "AXNotificationCenterBanner"]
     static let stackRoles: Set<String> = ["AXNotificationCenterAlertStack", "AXNotificationCenterBannerStack"]
     static let maximumItems = 50
     /// A brief grace avoids cutting off short alert tones when closing the
     /// original banner. This does not observe playback; longer sounds may stop.
     static let nativeCloseGrace: TimeInterval = 1.2
+    /// Another arrival can cut the system banner lifetime to a second.
+    /// This timer starts only after the island has received the notification.
+    static let islandOnlyCloseGrace: TimeInterval = 0.2
     /// Opening the center makes a window, and the center takes the keyboard
     /// a moment later. A read in between finds its list without the focus that
     /// marks it as the open center.
@@ -133,43 +162,85 @@ enum NotchNotificationSupport {
 
     /// Resolve only an unambiguous installed source. Formatting marks used by
     /// localized app labels are not part of the application's name.
+    private static func normalizedLabel(_ value: String) -> String {
+        let scalars = value.unicodeScalars.filter {
+            ![0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
+              0x2066, 0x2067, 0x2068, 0x2069].contains($0.value)
+        }
+        return String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func matchingSourceIdentifiers(for names: [String],
+                                                  applications: [(name: String, bundleIdentifier: String)]) -> Set<String> {
+        let names = names.filter { $0.utf8.count <= 256 }.map(normalizedLabel).filter { !$0.isEmpty }
+        guard !names.isEmpty else { return [] }
+        return Set(applications.filter { app in
+            names.contains { normalizedLabel(app.name).compare($0, options: .caseInsensitive) == .orderedSame }
+        }.map(\.bundleIdentifier))
+    }
+
     static func sourceBundleIdentifier(for names: [String],
                                        applications: [(name: String, bundleIdentifier: String)]) -> String? {
-        func label(_ value: String) -> String {
-            let scalars = value.unicodeScalars.filter {
-                ![0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069].contains($0.value)
-            }
-            return String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        let names = names.filter { $0.utf8.count <= 256 }.map(label).filter { !$0.isEmpty }
-        let matches = Set(applications.filter { app in
-            names.contains { label(app.name).compare($0, options: .caseInsensitive) == .orderedSame }
-        }.map(\.bundleIdentifier))
+        let matches = matchingSourceIdentifiers(for: names, applications: applications)
         return matches.count == 1 ? matches.first : nil
     }
 
     /// Many messages arrive while their app is closed, so installed apps can
-    /// name a source too. A running match wins; otherwise the name must stay
-    /// unambiguous across both lists.
+    /// name a source too. Embedded helpers sometimes share the host's name.
+    /// Use a helper only when no standalone app matches.
     static func sourceBundleIdentifier(for names: [String],
                                        running: [(name: String, bundleIdentifier: String)],
-                                       installed: [(name: String, bundleIdentifier: String)]) -> String? {
-        sourceBundleIdentifier(for: names, applications: running)
-            ?? sourceBundleIdentifier(for: names, applications: running + installed)
+                                       installed: [(name: String, bundleIdentifier: String)],
+                                       embedded: [(name: String, bundleIdentifier: String)] = []) -> String? {
+        if let runningMatch = sourceBundleIdentifier(for: names, applications: running) { return runningMatch }
+        let standalone = matchingSourceIdentifiers(for: names, applications: running + installed)
+        if !standalone.isEmpty { return standalone.count == 1 ? standalone.first : nil }
+        return sourceBundleIdentifier(for: names, applications: embedded)
     }
 
-    /// Native formatted descriptions include the app before the same labelled
-    /// message fields. Remove that exact suffix rather than splitting names or
-    /// message text at commas, which may be part of their content.
-    static func applicationLabel(from description: String, content: NotchNotificationContent) -> String? {
-        let suffix = ", " + [content.title, content.subtitle, content.body].filter { !$0.isEmpty }.joined(separator: ", ")
-        guard description.utf8.count <= 50_000, description.hasSuffix(suffix) else { return nil }
-        let source = String(description.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-        return source.isEmpty || source.utf8.count > 256 ? nil : source
+    static func isEmbeddedApplication(at url: URL?) -> Bool {
+        url?.standardizedFileURL.deletingLastPathComponent().pathComponents.contains {
+            ($0 as NSString).pathExtension.caseInsensitiveCompare("app") == .orderedSame
+        } ?? false
+    }
+
+    /// Match the complete AX message and the system's surrounding wording.
+    /// The caller must still resolve the resulting labels to an installed app.
+    static func applicationLabels(from description: String, content: NotchNotificationContent,
+                                  formats: [ApplicationDescriptionFormat] = []) -> [String] {
+        guard description.utf8.count <= 50_000 else { return [] }
+        let fields = [content.title, content.subtitle, content.body].map(normalizedLabel).filter { !$0.isEmpty }
+        guard !fields.isEmpty else { return [] }
+        let description = normalizedLabel(description)
+        let message = fields.joined(separator: ", ")
+        var labels = formats.compactMap { format -> String? in
+            let tail = format.separator + message + format.suffix
+            guard description.hasSuffix(tail) else { return nil }
+            return normalizedLabel(String(description.dropLast(tail.count)))
+        }
+        // Older cards can use a plain separator with no localized annotation.
+        if let label = plainApplicationLabel(from: description, message: message) { labels.append(label) }
+        return labels.filter { !$0.isEmpty && $0.utf8.count <= 256 }
+    }
+
+    private static func plainApplicationLabel(from description: String, message: String) -> String? {
+        guard description.hasSuffix(message) else { return nil }
+        let prefix = description.dropLast(message.count)
+        guard let boundary = prefix.last,
+              boundary.isWhitespace || ",:，：、·—".contains(boundary) else { return nil }
+        var source = normalizedLabel(String(prefix))
+        if let punctuation = source.last, ",:，：、·—".contains(punctuation) {
+            source = normalizedLabel(String(source.dropLast()))
+        }
+        return source
     }
 
     static func dismissesNative(in defaults: UserDefaults = .standard) -> Bool {
         isEnabled(in: defaults) && defaults.bool(forKey: DefaultsKey.notchDismissNativeNotifications)
+    }
+
+    static func storesOnlyInIsland(in defaults: UserDefaults = .standard) -> Bool {
+        dismissesNative(in: defaults) && defaults.bool(forKey: DefaultsKey.notchNotificationsIslandOnly)
     }
 
     static func closeAction(in actions: [String], title: String) -> String? {
@@ -220,7 +291,7 @@ enum NotchNotificationSupport {
 /// a short message leaves no band of empty black at the ends, while a long
 /// one keeps the widest banner and wraps or truncates within it.
 enum NotchNotificationBannerLayout {
-    static let iconSize: CGFloat = 22
+    static let iconSize: CGFloat = 24
     static let spacing: CGFloat = 8
     static let wingRange: ClosedRange<CGFloat> = NotchNotice.minimumWing...190
     /// The inset from the island's curved end, and a little air so the

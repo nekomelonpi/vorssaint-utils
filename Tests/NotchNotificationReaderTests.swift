@@ -72,7 +72,7 @@ enum NotchNotificationReaderTests {
             return pressSucceeds
         }
         func same(_ lhs: Node, _ rhs: Node) -> Bool { lhs === rhs }
-        func reader() -> NotchNotificationReaderCore<Access> {
+        func reader(descriptionFormats: [NotchNotificationSupport.ApplicationDescriptionFormat] = []) -> NotchNotificationReaderCore<Access> {
             NotchNotificationReaderCore(access: self, allowed: { self.allowed }, clock: { self.time },
                                         receivedDate: { Date(timeIntervalSince1970: 100) },
                                         sourceApplicationName: { labels in
@@ -81,7 +81,8 @@ enum NotchNotificationReaderTests {
                                                                 (name: "Chat Notifications", bundleIdentifier: "test.chat")]
                                             guard let identifier = NotchNotificationSupport.sourceBundleIdentifier(for: labels, applications: applications) else { return nil }
                                             return applications.first { $0.bundleIdentifier == identifier }?.name
-                                        }, allowsNativeClose: { self.allowClose }, nativeCloseTitle: "Close",
+                                        }, sourceDescriptionFormats: descriptionFormats,
+                                        allowsNativeClose: { self.allowClose }, nativeCloseTitle: "Close",
                                         displays: { NotchNotificationReaderTests.displays })
         }
     }
@@ -114,6 +115,7 @@ enum NotchNotificationReaderTests {
         interruption(suite)
         identity(suite)
         nativeClosing(suite)
+        revokedNativeClose(suite)
         busyClosing(suite)
         nativeHiding(suite)
         hiddenWindowReturns(suite)
@@ -122,6 +124,8 @@ enum NotchNotificationReaderTests {
         openingRaces(suite)
         heldArrivalHiding(suite)
         heldArrivalMoveFailure(suite)
+        emptyWindowArrival(suite)
+        arrivalValidationRetry(suite)
         arrivalHiding(suite)
         arrivalFocus(suite)
         arrivalRecovery(suite)
@@ -233,6 +237,49 @@ enum NotchNotificationReaderTests {
         suite.expect(inbox.settleArrivals(stale, centerFocused: false, checkedAt: 14.4) == nil
                      && inbox.items.isEmpty && inbox.pendingItems.isEmpty,
                      "stopping or reattaching discards pending messages and rejects the old decision")
+    }
+
+    private static func emptyWindowArrival(_ suite: TestSuite) {
+        for focus in [true, false, nil] as [Bool?] {
+            var inbox = NotchNotificationInbox()
+            _ = inbox.update([])
+            inbox.windowCreated(at: 10)
+            guard let check = inbox.arrivalCheck else {
+                suite.expect(false, "a window opening schedules a focus check even with no readable messages")
+                continue
+            }
+            suite.expect(inbox.settleArrivals(check, centerFocused: focus, checkedAt: 10.4)?.isEmpty == true
+                         && inbox.arrivalCheck == nil,
+                         "an empty window decision expires after the normal grace, including when focus is unreadable")
+            let next = NotchSystemNotification(id: UUID(),
+                content: .init(app: "Chat", title: "Alex", subtitle: "", body: "A new banner"),
+                received: Date(timeIntervalSince1970: 100), canOpen: true)
+            suite.expect(inbox.update([next]).map(\.id) == [next.id],
+                         "a later banner in an existing window does not inherit the old focus decision")
+        }
+    }
+
+    private static func arrivalValidationRetry(_ suite: TestSuite) {
+        for recovers in [true, false] {
+            let (access, reader, window, home) = arriving()
+            access.allowClose = true
+            reader.prehide(window)
+            guard let item = reader.read()?.items.first else {
+                suite.expect(false, "the validation retry fixture has a live banner"); continue
+            }
+            access.failRead = "AXIdentifier"
+            access.time = 0.1
+            suite.expect(reader.hideNative([item.id]).isEmpty && !window.frame.intersects(screens)
+                         && reader.prehideRetryDelay != nil,
+                         "a brief failure to validate a prehidden banner does not bring it back or authorize closing it")
+            if recovers { access.failRead = nil }
+            access.time = NotchNotificationReaderCore<Access>.prehideGrace
+            _ = reader.hideNative([item.id])
+            suite.expect(recovers ? !window.frame.intersects(screens) : window.frame == home,
+                         "a prehidden banner stays away after successful validation or returns at the grace deadline")
+            suite.expect(reader.prehideRetryDelay == nil && access.performed.isEmpty,
+                         "validation retry ends without dismissing the original banner")
+        }
     }
 
     private static func openingRaces(_ suite: TestSuite) {
@@ -840,6 +887,24 @@ enum NotchNotificationReaderTests {
                      "a refresh that runs out of nodes closes nothing")
     }
 
+    private static func revokedNativeClose(_ suite: TestSuite) {
+        guard let (access, reader, _, banner, id) = hiddenFixture() else {
+            suite.expect(false, "the close revocation fixture has a live banner"); return
+        }
+        let action = "Name:Close\nTarget:0x0\nSelector:(null)"
+        banner.actions.append(action)
+        access.allowClose = true
+        var permitted = true
+        access.beforeRead = { operation, _ in
+            if operation == "actions" { permitted = false }
+        }
+        suite.expect(!reader.closeNative(id, whilePermitted: { permitted }) && access.performed.isEmpty,
+                     "revoking the mirrored copy during validation prevents the native action")
+        access.beforeRead = nil
+        suite.expect(reader.closeNative(id, whilePermitted: { true }) && access.performed == [action],
+                     "an individually validated banner can still be closed while the mirrored copy is retained")
+    }
+
     private static func nativeClosing(_ suite: TestSuite) {
         let access = Access(), root = card(legacy: true)
         let action = "Name:Close\nTarget:0x0\nSelector:(null)"
@@ -932,6 +997,23 @@ enum NotchNotificationReaderTests {
         access.roots = [noIcon]
         suite.expect(reader.read()?.items.first?.content.app == "Chat",
                "the native formatted description identifies a banner whose visible tree has no app image or header")
+        let groupedBody = "Message, with punctuation"
+        let grouped = Node("AXGroup", identifier: "request." + UUID().uuidString,
+                           subrole: "AXNotificationCenterBannerStack", children: [
+                               Node("AXStaticText", identifier: "title", value: "Alex"),
+                               Node("AXStaticText", identifier: "body", value: groupedBody),
+                               Node("AXStaticText", value: "More"),
+                           ])
+        grouped.strings["AXAttributedDescription"] = "Chat，Alex, \(groupedBody)，已叠放"
+        access.roots = [grouped]
+        let localizedReader = access.reader(descriptionFormats: ["%@，%@，已叠放"]
+            .compactMap(NotchNotificationSupport.ApplicationDescriptionFormat.init))
+        suite.expect(localizedReader.read()?.items.map(\.content) == [
+            NotchNotificationContent(app: "Chat", title: "Alex", subtitle: "", body: groupedBody)
+        ], "a live stacked banner supplies the app name without adding its group annotation to the message")
+        grouped.strings["AXAttributedDescription"] = "Unknown App，Alex, \(groupedBody)，已叠放"
+        suite.expect(localizedReader.read()?.items.first?.content.app.isEmpty == true,
+               "a valid stack format still requires a verified application")
         let namedLikeApp = card(sender: "Chat", legacy: true)
         namedLikeApp.strings["AXTitle"] = "Chat"
         access.roots = [namedLikeApp]

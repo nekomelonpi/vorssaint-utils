@@ -2042,6 +2042,7 @@ enum NotchTests {
         NotchAudioLevelTests.run { suite.expect($0, $1) }
         calendarContracts(suite)
         NotchNotificationTests.run(suite)
+        NotchNotificationPageTests.run(suite)
         NotchNotificationReaderTests.run(suite)
         NotchGestureTests.run(suite)
         NotchSectionPagingTests.run(suite)
@@ -3041,6 +3042,11 @@ enum NotchTests {
                 suite.expect(content <= geometry.contentBudget && content > 0,
                        "every page stays inside its preset's strip: \(layout) \(module)")
             }
+            var grown = geometry
+            grown.notificationsGrow = true
+            suite.expect(NotchModule.allCases.filter { $0 != .notifications }.allSatisfy {
+                grown.expandedSize(module: $0) == geometry.expandedSize(module: $0)
+            }, "growing the notifications page leaves every other page at its preset size: \(layout)")
             suite.expect(geometry.contentSize(for: geometry.expandedSize(module: .tools, panel: true)).height == geometry.pageBudget
                    && geometry.contentSize(for: geometry.expandedSize(module: .system, detail: true)).height == geometry.pageBudget
                    && geometry.pageBudget >= geometry.contentBudget,
