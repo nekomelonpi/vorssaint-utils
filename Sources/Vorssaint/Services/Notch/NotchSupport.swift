@@ -317,6 +317,39 @@ enum NotchLayout {
     /// One or two lines of the entry, until the pointer rests on it.
     static let clipboardCompactCardHeight: CGFloat = 52
     static let clipboardCardSpacing: CGFloat = 8
+    /// The notifications page reads as a vertical list like the clipboard's:
+    /// full-width cards with a leading app icon. Opening that
+    /// page may grow the island by a few cards; other pages keep their strip.
+    static let notificationCardHeight: CGFloat = 76
+    static let notificationCardSpacing: CGFloat = 8
+    static let notificationGrowthLimit: CGFloat = 120
+    static let notificationMaximumContentHeight: CGFloat = 360
+    /// A preset grows only while the setting is on. A height set by hand is
+    /// still clamped to the chosen height later in `expandedSize`.
+    /// Default on: a backup or a build that predates the setting has no
+    /// value for its key, and a missing value must not undo the taller list.
+    /// Lives here because the test harness compiles this file verbatim.
+    static var notificationsTallerList: Bool {
+        UserDefaults.standard.object(forKey: DefaultsKey.notchNotificationsTallerList) as? Bool ?? true
+    }
+    static func notificationContentHeight(native: CGFloat, grows: Bool) -> CGFloat {
+        let base = max(0, native)
+        // Never shrink a strip: a height set by hand can already be taller
+        // than the ceiling, and that page must keep exactly what it had.
+        return grows ? max(base, min(notificationMaximumContentHeight, base + notificationGrowthLimit)) : base
+    }
+    /// Whole cards that fit before the list has to scroll.
+    static func notificationVisibleCards(contentHeight: CGFloat) -> Int {
+        let stride = notificationCardHeight + notificationCardSpacing
+        return max(0, Int(((max(0, contentHeight) + notificationCardSpacing) / stride).rounded(.down)))
+    }
+    /// An AX banner without a source label falls back to the page's title.
+    static func notificationSource(_ app: String, fallback: String) -> String {
+        app.isEmpty ? fallback : app
+    }
+    /// A message inserted at the top pulls the list up only when it was
+    /// already at the top: reading an older message must not jump away.
+    static func notificationFollowsInsertion(atTop: Bool) -> Bool { atTop }
     static let emptyHeight: CGFloat = 140
     /// The player as a phone's island lays it out: a small cover, the song
     /// beside it, the timeline and one row of buttons across the island,
@@ -1094,7 +1127,7 @@ enum NotchCapsuleLayout {
             + (messageWidth > 0 ? groupSpacing + messageWidth : 0)
     }
 
-    static func notificationIconSide(_ geometry: NotchGeometry) -> CGFloat { min(16, max(0, geometry.stripBodyHeight - 4)) }
+    static func notificationIconSide(_ geometry: NotchGeometry) -> CGFloat { min(19, max(0, geometry.stripBodyHeight - 4)) }
 
     /// Playing music: the cover in the round end, the title and the bars.
     /// Without a title, only the cover and the bars, at the capsule's ends.
@@ -2278,6 +2311,10 @@ struct NotchGeometry: Equatable {
     /// The 28-point controls a page that wraps the camera hands the row,
     /// as the player's lyrics and queue toggles while a song plays.
     var pageTrailingControls = 0
+    /// Only the notifications page takes a few extra cards while it is open
+    /// and the setting is on. Settings previews and every other page keep
+    /// the preset's strip exactly as it was.
+    var notificationsGrow = false
     private var allowsActivityFooter = true
     private var minimumCompactWidth: CGFloat = 0
     /// Narrower wings than this are dropped rather than drawn cramped.
@@ -2790,8 +2827,10 @@ struct NotchGeometry: Equatable {
             case .agents:
                 // Only the cards a person chose; a short set leaves a short island.
                 contentHeight = min(budget, agentsHeight.map { $0 > 0 ? $0 : NotchLayout.emptyHeight } ?? budget)
+            case .notifications:
+                contentHeight = NotchLayout.notificationContentHeight(native: budget, grows: notificationsGrow)
             // Lists and previews fill the chosen content budget.
-            case .mixer, .calendar, .clipboard, .captures, .files, .notifications, .downloads, .camera, .scratchpad, .watch:
+            case .mixer, .calendar, .clipboard, .captures, .files, .downloads, .camera, .scratchpad, .watch:
                 contentHeight = budget
             }
         }

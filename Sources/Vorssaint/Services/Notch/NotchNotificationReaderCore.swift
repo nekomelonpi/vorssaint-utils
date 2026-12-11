@@ -39,6 +39,7 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
     private let clock: () -> TimeInterval
     private let receivedDate: () -> Date
     private let sourceApplicationName: ([String]) -> String?
+    private let sourceDescriptionFormats: [NotchNotificationSupport.ApplicationDescriptionFormat]
     private let allowsNativeClose: () -> Bool
     private let nativeCloseTitle: String
     private let displays: () -> [CGRect]
@@ -67,6 +68,7 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
          clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          receivedDate: @escaping () -> Date = Date.init,
          sourceApplicationName: @escaping ([String]) -> String? = { _ in nil },
+         sourceDescriptionFormats: [NotchNotificationSupport.ApplicationDescriptionFormat] = [],
          allowsNativeClose: @escaping () -> Bool = { false }, nativeCloseTitle: String = "",
          displays: @escaping () -> [CGRect] = { [] }) {
         self.access = access
@@ -74,6 +76,7 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
         self.clock = clock
         self.receivedDate = receivedDate
         self.sourceApplicationName = sourceApplicationName
+        self.sourceDescriptionFormats = sourceDescriptionFormats
         self.allowsNativeClose = allowsNativeClose
         self.nativeCloseTitle = nativeCloseTitle
         self.displays = displays
@@ -170,17 +173,19 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
         return access.press(target.root) ? .handedOff : .uncertain
     }
 
-    func closeNative(_ id: UUID) -> Bool {
+    func closeNative(_ id: UUID, whilePermitted: () -> Bool = { true }) -> Bool {
         // Closing persistent alerts can stop alarms. Only transient banners
         // may be replaced automatically; validate their current container too.
-        guard allowsNativeClose(), read() != nil else { return false }
+        guard whilePermitted(), allowsNativeClose(), read() != nil else { return false }
         // The refresh can spend nearly the whole traversal on a large stack.
         // Validation gets a budget of its own so a busy center does not leave
         // the banner open; a check it cannot finish still closes nothing.
         beginRead()
-        guard let target = validatedTarget(id), target.transient,
+        guard let target = validatedTarget(id), target.transient else { return false }
+        let subrole = string(target.root, "AXSubrole") ?? ""
+        guard subrole != "AXNotificationCenterAlert", !NotchNotificationSupport.stackRoles.contains(subrole),
               let action = NotchNotificationSupport.closeAction(in: actions(target.root), title: nativeCloseTitle),
-              usable, allowsNativeClose() else { return false }
+              usable, allowsNativeClose(), whilePermitted() else { return false }
         return access.perform(action, on: target.root)
     }
 
@@ -208,26 +213,31 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
         }
         var failed = Set<UUID>()
         var kept: [Access.Element] = []
+        var awaitingValidation: [Access.Element] = []
         for group in groups {
             guard !untakenWindows.contains(where: { access.same($0, group.window) }),
                   group.targets.allSatisfy({ $0.transient && (shown.contains($0.item.id) || holding.contains($0.item.id)) }) else {
                 show(group.window); continue
             }
             // Every message in the window must still be the one the island took.
-            guard group.targets.allSatisfy({ validatedTarget($0.item.id) != nil }), usable else { continue }
+            guard group.targets.allSatisfy({ validatedTarget($0.item.id) != nil }), usable else {
+                if !usable { awaitingValidation.append(group.window) }
+                continue
+            }
             switch hide(group.window) {
             case true?: kept.append(group.window)
             case false?: failed.formUnion(group.targets.map(\.item.id).filter { shown.contains($0) })
             case nil: break
             }
         }
-        // A window moved on arrival whose banner the island did not take
-        // comes back now; one still holding no banner, once its grace is over.
+        // Put back windows the island declined. An empty window or a failed
+        // accessibility read can wait out the original prehide grace.
         let now = clock()
         prehiddenWindows.removeAll { record in
             if kept.contains(where: { access.same($0, record.window) }) { return true }
             let holdsBanner = groups.contains { access.same($0.window, record.window) }
-            guard holdsBanner || now - record.since >= Self.prehideGrace else { return false }
+            let needsRetry = awaitingValidation.contains { access.same($0, record.window) }
+            guard (holdsBanner && !needsRetry) || now - record.since >= Self.prehideGrace else { return false }
             return show(record.window)
         }
         // Also once its banners are gone and only such an alert is left.
@@ -407,10 +417,12 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
         }
         guard usable, let content = NotchNotificationSupport.content(from: texts) else { return nil }
         guard content.app.isEmpty else { return content }
-        if let description = string(root, "AXAttributedDescription"),
-           let label = NotchNotificationSupport.applicationLabel(from: description, content: content),
-           let source = sourceApplicationName([label]), usable {
-            return NotchNotificationContent(app: source, title: content.title, subtitle: content.subtitle, body: content.body)
+        if let description = string(root, "AXAttributedDescription") {
+            let labels = NotchNotificationSupport.applicationLabels(from: description, content: content,
+                                                                   formats: sourceDescriptionFormats)
+            if let source = sourceApplicationName(labels), usable {
+                return NotchNotificationContent(app: source, title: content.title, subtitle: content.subtitle, body: content.body)
+            }
         }
         let messageText = [content.title, content.subtitle, content.body]
         let sourceLabels = imageLabels.filter { label in

@@ -918,6 +918,10 @@ final class NotchService: ObservableObject {
         result.requiresFullWidthHeader = selected == .captures && captureActions != nil
             && !showingSections && !showingAppPanel && selectedMetric == nil
         result.pageTop = expandedPageTop
+        // Only the open notifications page grows. The gallery, the app panel
+        // and a metric detail keep the size they always had.
+        result.notificationsGrow = selected == .notifications && !showingSections
+            && !showingAppPanel && selectedMetric == nil && NotchLayout.notificationsTallerList
         if result.pageTop == .wrapsCamera { result.pageTrailingControls = playerToggleCount }
         // Under a preset each page takes the width it needs, up to the
         // preset's; the gallery, details and the empty island keep the chosen
@@ -4311,7 +4315,15 @@ final class NotchService: ObservableObject {
                 guard let self else { return }
                 let shown = self.show(NotchNotice(event: .systemNotification, title: item.content.title,
                                                  detail: item.content.body, symbol: "bell.fill", notification: item.content, notificationID: item.id))
-                if shown, !self.expanded, self.captureControls == nil, !self.dragPlaceholder {
+                let visibleInbox = self.expanded && self.selected == .notifications
+                    && !self.showingSections && !self.showingAppPanel && self.selectedMetric == nil
+                    && !self.showingCommandBar
+                // Keep the system copy if another page or presentation state
+                // prevented the island from showing either the banner or inbox.
+                let canReplace = NotchNotificationSupport.storesOnlyInIsland()
+                    ? self.acceptsSystemFeedback && ((shown && self.noticeCanPresent) || visibleInbox)
+                    : shown || self.expanded
+                if canReplace, self.captureControls == nil, !self.dragPlaceholder {
                     NotchNotificationService.shared.hideNative(item.id)
                 }
             }.store(in: &subscriptions)

@@ -4,11 +4,14 @@
 import AppKit
 import ApplicationServices
 import Combine
+import OSLog
 
 /// Keeps only notifications received during this unlocked, opted-in session.
 /// Native banners are preserved; no notification databases or message stores are read.
 final class NotchNotificationService: ObservableObject {
     static let shared = NotchNotificationService()
+    private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "vorssaint",
+                                    category: "NotchNotifications")
     @Published private var inbox = NotchNotificationInbox()
     var items: [NotchSystemNotification] { inbox.items }
     @Published private(set) var monitoring = false
@@ -33,6 +36,7 @@ final class NotchNotificationService: ObservableObject {
     /// Banners the island shows, whose originals stay out of sight.
     private var shownIDs = Set<UUID>()
     private var closingIDs = Set<UUID>()
+    private var closePermissions: [UUID: DispatchWorkItem] = [:]
     private var placing = false
     private var hidesNative = false
     private var heldCheck: NotchNotificationInbox.ArrivalCheck?
@@ -93,6 +97,7 @@ final class NotchNotificationService: ObservableObject {
         reader = NotchNotificationReader(pid: nextPID, cancellation: cancellation)
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
         monitoring = true
+        Self.log.info("Notification Center accessibility observer attached")
         scan()
     }
 
@@ -183,8 +188,15 @@ final class NotchNotificationService: ObservableObject {
         closingIDs.formIntersection(liveIDs)
         let arrivals = inbox.update(live)
         trimIcons()
-        for item in arrivals { received.send(item) }
+        publish(arrivals)
         scheduleArrivalCheck()
+    }
+
+    private func publish(_ arrivals: [NotchSystemNotification]) {
+        guard !arrivals.isEmpty else { return }
+        let withIcon = arrivals.filter { appIcons[$0.content.app] != nil }.count
+        Self.log.debug("Mirroring \(arrivals.count, privacy: .public) new notifications, \(withIcon, privacy: .public) with app icon")
+        for item in arrivals { received.send(item) }
     }
 
     /// A new window replaces both the deadline and the identity of a pending
@@ -205,7 +217,7 @@ final class NotchNotificationService: ObservableObject {
                     self.heldWork = nil; self.heldCheck = nil
                     if let arrivals = self.inbox.settleArrivals(check, centerFocused: focused, checkedAt: checkedAt) {
                         self.trimIcons()
-                        for item in arrivals { self.received.send(item) }
+                        self.publish(arrivals)
                         self.placeNative()
                     }
                     // Unknown focus keeps the batch pending, without a busy loop.
@@ -224,6 +236,11 @@ final class NotchNotificationService: ObservableObject {
         appIcons = appIcons.filter { sources.contains($0.key) }
         let ids = Set(retained.map(\.id))
         sourceApplications = sourceApplications.filter { ids.contains($0.key) }
+        closePermissions = closePermissions.filter { id, permission in
+            if ids.contains(id) { return true }
+            permission.cancel()
+            return false
+        }
     }
 
     func dismiss(_ id: UUID) {
@@ -244,8 +261,9 @@ final class NotchNotificationService: ObservableObject {
     func hideNative(_ id: UUID) {
         guard monitoring, NotchNotificationSupport.dismissesNative(),
               items.contains(where: { $0.id == id }) else { return }
+        if NotchNotificationSupport.storesOnlyInIsland() { closeNative(id, islandOnly: true) }
         guard NotchNotificationSupport.movesNativeWindow else {
-            if closingIDs.insert(id).inserted { closeNative(id) }
+            closeNative(id)
             return
         }
         shownIDs.insert(id)
@@ -277,22 +295,34 @@ final class NotchNotificationService: ObservableObject {
                     self.scheduleNativeRestore(after: retryDelay)
                     // Closed instead, so later passes do not move its window again.
                     self.shownIDs.subtract(failed)
-                    for id in failed where self.closingIDs.insert(id).inserted { self.closeNative(id) }
+                    for id in failed { self.closeNative(id) }
                 }
             }
         }
     }
 
-    /// Where a window cannot be moved, the original is closed instead after
-    /// a short grace for its sound.
-    private func closeNative(_ id: UUID) {
+    /// Wait for short notification sounds. A close can be revoked while
+    /// waiting, including after it has reached the accessibility queue.
+    private func closeNative(_ id: UUID, islandOnly: Bool = false) {
         guard monitoring, NotchNotificationSupport.dismissesNative(),
-              items.contains(where: { $0.id == id }) else { return }
+              items.contains(where: { $0.id == id }), closingIDs.insert(id).inserted else { return }
+        let permission = DispatchWorkItem {}
+        closePermissions[id] = permission
         let requested = generation
-        DispatchQueue.main.asyncAfter(deadline: .now() + NotchNotificationSupport.nativeCloseGrace) { [weak self] in
+        let grace = islandOnly ? NotchNotificationSupport.islandOnlyCloseGrace : NotchNotificationSupport.nativeCloseGrace
+        DispatchQueue.main.asyncAfter(deadline: .now() + grace) { [weak self] in
             guard let self, self.generation == requested, self.monitoring, let reader = self.reader,
-                  NotchNotificationSupport.dismissesNative() else { return }
-            self.queue.async { _ = reader.closeNative(id) }
+                  !permission.isCancelled, NotchNotificationSupport.dismissesNative() else { return }
+            self.queue.async {
+                let closed = reader.closeNative(id) {
+                    !permission.isCancelled && (!islandOnly || NotchNotificationSupport.storesOnlyInIsland())
+                }
+                if closed && islandOnly {
+                    Self.log.info("Removed the system copy of a mirrored notification")
+                } else if !closed && !permission.isCancelled {
+                    Self.log.debug("Could not close a mirrored native banner")
+                }
+            }
         }
     }
 
@@ -303,6 +333,7 @@ final class NotchNotificationService: ObservableObject {
     func open(_ id: UUID, completion: @escaping (NotchNotificationReader.ActionResult) -> Void) {
         guard openingID == nil, monitoring, NotchNotificationSupport.isEnabled(),
               items.contains(where: { $0.id == id }), let reader else { completion(.unavailable); return }
+        closePermissions.removeValue(forKey: id)?.cancel()
         openingID = id
         unavailableID = nil
         let requested = generation
@@ -336,6 +367,8 @@ final class NotchNotificationService: ObservableObject {
         // Cancelling first ends a read in flight at its next step, and the wait
         // still covers a move on its way, even one a later pass just queued.
         cancellation.cancel()
+        closePermissions.values.forEach { $0.cancel() }
+        closePermissions.removeAll()
         heldWork?.cancel(); heldWork = nil; heldCheck = nil
         reader?.restoreNativeSynchronously(on: queue)
         generation = UUID()

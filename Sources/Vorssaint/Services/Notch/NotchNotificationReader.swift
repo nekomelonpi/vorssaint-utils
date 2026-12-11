@@ -9,13 +9,22 @@ typealias NotchNotificationReader = NotchNotificationReaderCore<NotchNativeNotif
 extension NotchNotificationReaderCore where Access == NotchNativeNotificationAccess {
     convenience init(pid: pid_t, cancellation: DispatchWorkItem) {
         let bundle = Bundle(path: "/System/Library/CoreServices/NotificationCenter.app")
-        let closeTitle = bundle?.localizedString(forKey: "Close", value: "Close", table: "Localizable") ?? "Close"
+        let localized = bundle.map {
+            NotchNotificationSources.localizedTables("Localizable", in: $0, languages: Locale.preferredLanguages)
+        } ?? []
+        let closeTitle = localized.compactMap { $0["Close"] as? String }.first
+            ?? bundle?.localizedString(forKey: "Close", value: "Close", table: "Localizable") ?? "Close"
+        let descriptionFormats = NotchNotificationSupport.applicationDescriptionKeys.flatMap { key in
+            (localized.compactMap { $0[key] as? String } + [key])
+                .compactMap(NotchNotificationSupport.ApplicationDescriptionFormat.init)
+        }
         self.init(access: NotchNativeNotificationAccess(pid: pid),
                   allowed: { !cancellation.isCancelled && NotchNotificationSupport.isEnabled() && AXIsProcessTrusted() },
                   sourceApplicationName: { labels in
                       guard !labels.isEmpty else { return nil }
                       return NotchNotificationSources.source(for: labels)?.name
-                  }, allowsNativeClose: { NotchNotificationSupport.dismissesNative() }, nativeCloseTitle: closeTitle,
+                  }, sourceDescriptionFormats: descriptionFormats,
+                  allowsNativeClose: { NotchNotificationSupport.dismissesNative() }, nativeCloseTitle: closeTitle,
                   displays: {
                       var count: UInt32 = 0
                       guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
@@ -41,22 +50,59 @@ enum NotchNotificationSources {
     static func refreshIfStale() {
         let now = ProcessInfo.processInfo.systemUptime
         guard lock.withLock({ walkedAt.map { now - $0 >= maximumAge } ?? true }) else { return }
+        let languages = Locale.preferredLanguages
         let apps = InstalledApps.installedApplications(includeSystemApplications: true)
-            .compactMap { app -> Identity? in app.bundleID.map { (app.name, $0) } }
+            .flatMap { app -> [Identity] in
+                guard let identifier = app.bundleID else { return [] }
+                return names(for: app, languages: languages).map { ($0, identifier) }
+            }
         lock.withLock { installed = apps; walkedAt = now }
     }
 
+    private static func names(for app: InstalledApps.InstalledApp, languages: [String]) -> [String] {
+        guard let bundle = Bundle(url: app.url) else { return [app.name] }
+        let keys = ["CFBundleDisplayName", "CFBundleName"]
+        let localized = localizedTables("InfoPlist", in: bundle, languages: languages).flatMap { values in
+            keys.compactMap { values[$0] as? String }
+        }
+        let names = localized + [app.name] + keys.compactMap { bundle.infoDictionary?[$0] as? String }
+        var seen = Set<String>()
+        return names.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    fileprivate static func localizedTables(_ name: String, in bundle: Bundle,
+                                             languages: [String]) -> [[String: Any]] {
+        guard let resources = bundle.resourceURL else { return [] }
+        let localizations = Bundle.preferredLocalizations(from: bundle.localizations, forPreferences: languages)
+        let table = plist(at: resources.appendingPathComponent("\(name).loctable"))
+        return localizations.compactMap { language in
+            table?[language] as? [String: Any]
+                ?? plist(at: resources.appendingPathComponent("\(language).lproj/\(name).strings"))
+        }
+    }
+
+    private static func plist(at url: URL) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: url),
+              let value = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) else { return nil }
+        return value as? [String: Any]
+    }
+
     static func source(for labels: [String]) -> (name: String, bundleIdentifier: String)? {
-        let running = NSWorkspace.shared.runningApplications.compactMap { app -> Identity? in
-            guard let name = app.localizedName, let identifier = app.bundleIdentifier else { return nil }
-            return (name, identifier)
+        guard labels.contains(where: { !$0.isEmpty }) else { return nil }
+        var running: [Identity] = []
+        var embedded: [Identity] = []
+        for app in NSWorkspace.shared.runningApplications {
+            guard let name = app.localizedName, let identifier = app.bundleIdentifier else { continue }
+            if NotchNotificationSupport.isEmbeddedApplication(at: app.bundleURL) {
+                embedded.append((name, identifier))
+            } else {
+                running.append((name, identifier))
+            }
         }
         let installed = lock.withLock { self.installed }
         guard let identifier = NotchNotificationSupport.sourceBundleIdentifier(
-            for: labels, running: running, installed: installed) else { return nil }
-        guard let name = (running.first { $0.bundleIdentifier == identifier }
-                          ?? installed.first { $0.bundleIdentifier == identifier })?.name else { return nil }
-        return (name, identifier)
+            for: labels, running: running, installed: installed, embedded: embedded) else { return nil }
+        return (running + installed + embedded).first { $0.bundleIdentifier == identifier }
     }
 }
 

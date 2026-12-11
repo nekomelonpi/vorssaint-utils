@@ -14,6 +14,8 @@ struct NotchSettings: View {
     @AppStorage(DefaultsKey.notchKeyboardLight) private var keyboardLight = true
     @AppStorage(DefaultsKey.notchNotificationsEnabled) private var notificationsEnabled = true
     @AppStorage(DefaultsKey.notchDismissNativeNotifications) private var dismissNativeNotifications = false
+    @AppStorage(DefaultsKey.notchNotificationsIslandOnly) private var notificationsIslandOnly = false
+    @AppStorage(DefaultsKey.notchNotificationsTallerList) private var notificationsTallerList = true
     @AppStorage(DefaultsKey.notchTimerEnabled) private var timerEnabled = true
     @AppStorage(DefaultsKey.notchTimerSoundEnabled) private var timerSoundEnabled = true
     @AppStorage(DefaultsKey.notchHideTimerCountdown) private var hideTimerCountdown = false
@@ -118,7 +120,8 @@ struct NotchSettings: View {
     private var configuration: [String] {
         [String(enabled), String(calendarEnabled), String(calendarCountdown), String(calendarCountdownLead),
          String(calendarTimeLeft),
-         String(notificationsEnabled), String(dismissNativeNotifications), String(gesturesEnabled),
+         String(notificationsEnabled), String(dismissNativeNotifications), String(notificationsTallerList),
+         String(gesturesEnabled),
          String(lyricsEnabled), String(lyricsOnline), String(queueEnabled), String(liveEqualizer),
          String(showPlayingMusic), String(includeOtherPlayers), String(musicShowVolume), idle, hiddenControls, controlOrder, size,
          String(timerEnabled), String(timerSoundEnabled), String(hideTimerCountdown),
@@ -457,8 +460,13 @@ struct NotchSettings: View {
                                      isOn: $liveEqualizer, feature: .notchLiveEqualizer, enabled: NotchAudioLevelSupport.isSupported)
         case .notifications:
             let notifications = FeatureStrings.notchNotifications(l10n.language)
+            let islandOnly = FeatureStrings.notchNotificationsIslandOnly(l10n.language)
             switchRow("bell.slash", notifications.hideSystemBanner, caption: notifications.hideSystemBannerHint,
                       isOn: $dismissNativeNotifications)
+            switchRow("tray", islandOnly.title, caption: islandOnly.hint, isOn: $notificationsIslandOnly)
+                .disabled(!notificationsEnabled || !dismissNativeNotifications)
+            switchRow("rectangle.expand.vertical", notifications.tallerList, caption: notifications.tallerListHint,
+                      isOn: $notificationsTallerList)
             if notificationsEnabled, !permissions.accessibility { PermissionRow(kind: .accessibility) }
         case .downloads:
             NotchDownloadsSettingsControls()

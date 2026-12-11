@@ -9,6 +9,9 @@ struct NotchNotificationsView: View {
     @ObservedObject private var service = NotchNotificationService.shared
     @ObservedObject private var permissions = Permissions.shared
     @ObservedObject private var l10n = L10n.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Only a list resting at its start follows a message inserted at the top.
+    @State private var atTop = true
     private var text: NotchNotificationStrings { FeatureStrings.notchNotifications(l10n.language) }
 
     var body: some View {
@@ -32,18 +35,39 @@ struct NotchNotificationsView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                let rows = NotchLayout.railRows(count: service.items.count,
-                                                perRow: NotchLayout.railCapacity(width: size.width, itemWidth: 240, spacing: 8),
-                                                rowHeight: 120, spacing: 8, height: size.height)
-                let cardHeight = (size.height - CGFloat(rows - 1) * 8) / CGFloat(rows)
-                NotchRail(items: service.items, rows: rows, itemWidth: 240, width: size.width) { item in
-                    NotchNotificationRow(item: item, service: service, text: text)
-                        .frame(height: cardHeight)
-                }
+                list
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .environment(\.locale, l10n.language.formattingLocale())
+    }
+
+    /// Messages read downwards like the clipboard history does: each card
+    /// takes the page's full width, so its source and its text have room and
+    /// the whole inbox is one scroll away instead of one column at a time.
+    private var list: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: NotchLayout.notificationCardSpacing) {
+                    ForEach(service.items) { item in
+                        NotchNotificationRow(item: item, service: service, text: text)
+                            .id(item.id)
+                    }
+                }
+            }
+            .scrollIndicators(.automatic)
+            .notchScrollTop(atTop: $atTop)
+            .notchScrollEdgeFade()
+            // A new message is inserted at index 0. Pull the list to it only
+            // while it was already at the top, so reading an older message
+            // never jumps out from under the pointer.
+            .onChange(of: service.items.first?.id) { _, id in
+                guard let id, NotchLayout.notificationFollowsInsertion(atTop: atTop) else { return }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+                    proxy.scrollTo(id, anchor: .top)
+                }
+            }
+        }
     }
 }
 
@@ -74,8 +98,7 @@ struct NotchClearNotificationsButton: View {
     }
 }
 
-/// One card per message: its app and actions on top, the text below taking
-/// whatever room the card has.
+/// The source icon stays beside the message and the card grows with its text.
 private struct NotchNotificationRow: View {
     let item: NotchSystemNotification
     @ObservedObject var service: NotchNotificationService
@@ -83,45 +106,98 @@ private struct NotchNotificationRow: View {
     @State private var feedback: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                NotchNotificationAppIcon(app: item.content.app, size: 18)
-                Text(item.content.app.isEmpty ? text.title : item.content.app)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Text(item.received, format: .dateTime.hour().minute()).monospacedDigit()
-                if service.openingID == item.id {
-                    ProgressView().controlSize(.mini)
-                } else if service.canOpen(item) {
-                    NotchIconButton(symbol: "arrow.up.forward.app", title: text.open) {
-                        feedback = nil
-                        service.open(item.id) { result in
-                            if result == .unavailable || result == .uncertain { feedback = text.unavailable }
-                        }
-                    }
-                    .disabled(service.openingID != nil)
+        HStack(alignment: .top, spacing: 10) {
+            NotchNotificationAppIcon(app: item.content.app, size: 34)
+                .padding(.top, 3)
+            VStack(alignment: .leading, spacing: 3) {
+                header
+                Text(item.content.title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(2)
+                if !item.content.subtitle.isEmpty {
+                    Text(item.content.subtitle)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(1)
                 }
-                NotchIconButton(symbol: "xmark", title: text.dismiss) { service.dismiss(item.id) }
-                    .disabled(service.openingID == item.id)
+                if !item.content.body.isEmpty {
+                    Text(item.content.body)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.86))
+                        .lineLimit(3)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let message = feedback ?? (service.unavailableID == item.id ? text.unavailable : nil) {
+                    Text(message).font(.caption).foregroundStyle(.orange).lineLimit(1)
+                }
             }
-            .font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
-            .frame(height: 22)
-            Text(item.content.title).font(.system(size: 13, weight: .semibold)).lineLimit(2)
-            if !item.content.subtitle.isEmpty { Text(item.content.subtitle).font(.system(size: 12)).lineLimit(1) }
-            if !item.content.body.isEmpty {
-                Text(item.content.body).font(.system(size: 12)).foregroundStyle(.white.opacity(0.8))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            }
-            if let message = feedback ?? (service.unavailableID == item.id ? text.unavailable : nil) {
-                Text(message).font(.caption).foregroundStyle(.orange).lineLimit(1)
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
-        .clipped()
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, minHeight: NotchLayout.notificationCardHeight, alignment: .topLeading)
+        .fixedSize(horizontal: false, vertical: true)
+        .background {
+            let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+            shape.fill(Color(white: 0.11))
+                .overlay { shape.strokeBorder(.white.opacity(0.08), lineWidth: 1) }
+        }
         .accessibilityElement(children: .contain)
+    }
+
+    private var header: some View {
+        HStack(spacing: 4) {
+            Text(NotchLayout.notificationSource(item.content.app, fallback: text.title))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.white.opacity(0.72))
+                .lineLimit(1)
+                .layoutPriority(1)
+            Spacer(minLength: 4)
+            Text(item.received, format: .dateTime.hour().minute())
+                .font(.system(size: 10)).monospacedDigit()
+                .foregroundStyle(.white.opacity(0.6))
+                .fixedSize()
+            if service.openingID == item.id {
+                ProgressView().controlSize(.mini).frame(width: 28)
+            } else if service.canOpen(item) {
+                NotchIconButton(symbol: "arrow.up.forward.app", title: text.open) {
+                    feedback = nil
+                    service.open(item.id) { result in
+                        if result == .unavailable || result == .uncertain { feedback = text.unavailable }
+                    }
+                }
+                .disabled(service.openingID != nil)
+            }
+            NotchIconButton(symbol: "xmark", title: text.dismiss) { service.dismiss(item.id) }
+                .disabled(service.openingID == item.id)
+        }
+        .frame(height: 24)
+    }
+}
+
+/// Tracks whether the list rests at its start. Older macOS keeps the
+/// conservative default, which follows a new message as the old rail did.
+private struct NotchScrollTopReader: ViewModifier {
+    @Binding var atTop: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 15, *) {
+            content
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    geometry.contentOffset.y <= 1
+                } action: { _, value in
+                    atTop = value
+                }
+        } else {
+            content
+        }
+    }
+}
+
+private extension View {
+    func notchScrollTop(atTop: Binding<Bool>) -> some View {
+        modifier(NotchScrollTopReader(atTop: atTop))
     }
 }
 
